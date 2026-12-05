@@ -24,9 +24,16 @@ error()   { printf '%b\n' "${RED}[ERROR]${NC} $*" >&2; }
 
 on_error() {
     local line="$1"
-    error "Ошибка выполнения в строке ${line}. Установка остановлена."
+    error "Ошибка выполнения в строке ${line}. Текущий этап будет отмечен как неуспешный."
 }
 trap 'on_error "$LINENO"' ERR
+
+# Итоги этапов собираются в основном процессе; каждый этап запускается
+# в отдельном процессе, чтобы его ошибка не прерывала остальные этапы.
+declare -a STAGE_NAMES=()
+declare -a STAGE_STATUSES=()
+declare -a STAGE_CODES=()
+declare -a STAGE_DURATIONS=()
 
 require_root() {
     if [[ "${EUID}" -ne 0 ]]; then
@@ -246,20 +253,92 @@ install_motd() {
 install_awg_toolza() {
     printf '\n%b\n' "${CYAN}========== 4. УСТАНОВКА AWG TOOLZA ==========${NC}"
 
-    local url path
+    local url path temp_path
     url="https://raw.githubusercontent.com/genaRijoff/awg-multi-script/main/awg2.sh"
     path="/usr/local/bin/awg2"
+    temp_path="$(mktemp)"
 
     info "Загрузка AWG Toolza..."
-    curl --fail --show-error --silent --location "${url}" --output "${path}"
-    chmod 755 "${path}"
+    if ! curl --fail --show-error --silent --location "${url}" --output "${temp_path}"; then
+        rm -f "${temp_path}"
+        error "Не удалось загрузить AWG Toolza."
+        return 1
+    fi
+    install -m 755 "${temp_path}" "${path}"
+    rm -f "${temp_path}"
 
     success "AWG Toolza сохранён в ${path}."
     warn "Сейчас будет запущено интерактивное меню AWG Toolza."
     printf '\n'
 
-    "${path}"
-    success "AWG Toolza завершил работу."
+    if "${path}"; then
+        success "AWG Toolza завершил работу."
+    else
+        local status=$?
+        error "AWG Toolza завершился с кодом ${status}. Сам скрипт сохранён: ${path}"
+        return "${status}"
+    fi
+}
+
+run_stage() {
+    local name="$1"
+    local function_name="$2"
+    local started finished elapsed status
+
+    STAGE_NAMES+=("${name}")
+    info "Начинается этап: ${name}"
+    started="$(date +%s)"
+
+    # Асинхронный запуск сохраняет независимый errexit внутри этапа,
+    # а wait позволяет перехватить код возврата и продолжить сценарий.
+    "${function_name}" &
+    local pid=$!
+    if wait "${pid}"; then
+        status=0
+        STAGE_STATUSES+=("SUCCESS")
+        STAGE_CODES+=("0")
+        success "Этап «${name}» завершён успешно."
+    else
+        status=$?
+        STAGE_STATUSES+=("FAILED")
+        STAGE_CODES+=("${status}")
+        error "Этап «${name}» завершился с ошибкой (код ${status}). Переходим к следующему этапу."
+    fi
+
+    finished="$(date +%s)"
+    elapsed=$((finished - started))
+    STAGE_DURATIONS+=("${elapsed} сек.")
+}
+
+print_report() {
+    local i ok=0 failed=0 overall=0
+
+    printf '\n%b\n' "${CYAN}=================================================="
+    printf '%b\n' "                 ИТОГОВЫЙ ОТЧЁТ"
+    printf '%b\n\n' "==================================================${NC}"
+
+    for i in "${!STAGE_NAMES[@]}"; do
+        if [[ "${STAGE_STATUSES[$i]}" == "SUCCESS" ]]; then
+            printf '%b\n' "${GREEN}[ УСПЕШНО ]${NC} ${STAGE_NAMES[$i]} — ${STAGE_DURATIONS[$i]}"
+            ((ok += 1))
+        else
+            printf '%b\n' "${RED}[ ОШИБКА  ]${NC} ${STAGE_NAMES[$i]} — код ${STAGE_CODES[$i]}, ${STAGE_DURATIONS[$i]}"
+            ((failed += 1))
+            overall=1
+        fi
+    done
+
+    printf '\nУспешно: %s | С ошибками: %s\n' "${ok}" "${failed}"
+    if (( overall == 0 )); then
+        success "Все этапы завершились успешно."
+    else
+        warn "Установка завершилась частично. Посмотрите ошибки выше и повторите проблемные этапы вручную."
+    fi
+    printf '%s\n' \
+        "Проверьте вход по SSH-ключу во втором терминале, не закрывая текущую сессию." \
+        "Для повторного запуска AWG Toolza выполните: awg2" \
+        ""
+    return "${overall}"
 }
 
 main() {
@@ -272,20 +351,17 @@ main() {
         exit 0
     fi
 
-    update_system
-    setup_ssh
-    install_motd
-    install_awg_toolza
+    run_stage "Обновление Ubuntu и базовые пакеты" update_system
+    run_stage "SSH: публичный ключ и защита входа" setup_ssh
+    run_stage "Кастомный MOTD" install_motd
+    run_stage "AWG Toolza" install_awg_toolza
 
-    printf '\n%b\n' "${GREEN}=================================================="
-    printf '%b\n' "              УСТАНОВКА ЗАВЕРШЕНА"
-    printf '%b\n\n' "==================================================${NC}"
-
-    success "Все этапы основного установщика завершены."
-    printf '%s\n' \
-        "Проверьте вход по SSH-ключу, не закрывая текущую сессию." \
-        "Для повторного запуска AWG Toolza выполните: awg2" \
-        ""
+    if print_report; then
+        return 0
+    else
+        # Это ожидаемый итоговый статус, а не необработанная ошибка команды.
+        exit 1
+    fi
 }
 
 main "$@"
